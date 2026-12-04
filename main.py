@@ -15,7 +15,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI( title = "Yogorys scoring API" )
+app = FastAPI( title = "Yogorys scoring API" , telemetry={
+        "auto_configure": False,
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+    },)
 
 app.add_middleware(
     CORSMiddleware,
