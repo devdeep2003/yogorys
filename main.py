@@ -1,9 +1,9 @@
 from typing import Optional , Literal
-from fastapi import FastAPI, HTTPException , Depends
+from fastapi import FastAPI, HTTPException , Depends , Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from db.database import Base , engine , getDB
-from db.models import Candidates , Judges , TitleRoundScore, ChampionOfChampionScores
+from db.models import Candidates , Judges , TitleRoundScore, ChampionOfChampionScores , ResultRelease
 from utils.scoring_logics import group_scoring , title_round_scoring 
 from utils.verifyAdmin import verify_admin
 import csv
@@ -24,6 +24,179 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+ALL_BRACKETS = [
+    ("A", "M"),
+    ("A", "F"),
+    ("B", "M"),
+    ("B", "F"),
+    ("C", "M"),
+    ("C", "F"),
+    ("D", "M"),
+    ("D", "F"),
+    ("E", "F"),
+    ("F", "F"),
+    ("G", "F"),
+    ("SeniorM", "M"),
+]
+
+
+def is_result_released(db: Session, release_key: str) -> bool:
+  row = (
+      db.query(ResultRelease)
+      .filter(ResultRelease.release_key == release_key)
+      .first()
+  )
+  return bool(row and row.is_released)
+
+
+def _count_unscored(db: Session, release_key: str) -> tuple[int, int]:
+  if release_key.startswith("group:"):
+    parts = release_key.split(":")
+    if len(parts) != 3:
+      raise HTTPException(status_code=400, detail="Invalid group release_key")
+    _, group_name, gender = parts
+    total = (
+        db.query(Candidates)
+        .filter(Candidates.group_name == group_name, Candidates.gender == gender)
+        .count()
+    )
+    unscored = (
+        db.query(Candidates)
+        .filter(
+            Candidates.group_name == group_name,
+            Candidates.gender == gender,
+            Candidates.actual_score.is_(None),
+        )
+        .count()
+    )
+    return total, unscored
+
+  if release_key == "title":
+    total = db.query(TitleRoundScore).count()
+    unscored = (
+        db.query(TitleRoundScore)
+        .filter(TitleRoundScore.actual_score.is_(None))
+        .count()
+    )
+    return total, unscored
+
+  if release_key == "coc":
+    total = db.query(ChampionOfChampionScores).count()
+    unscored = (
+        db.query(ChampionOfChampionScores)
+        .filter(ChampionOfChampionScores.actual_score.is_(None))
+        .count()
+    )
+    return total, unscored
+
+  raise HTTPException(status_code=400, detail="Unknown release_key")
+
+
+@app.get("/admin/releases", status_code=200, dependencies=[Depends(verify_admin)])
+def get_admin_releases(db: Session = Depends(getDB)):
+  existing = {r.release_key: r for r in db.query(ResultRelease).all()}
+  items = []
+
+  for group_name, gender in ALL_BRACKETS:
+    key = f"group:{group_name}:{gender}"
+    total, unscored = _count_unscored(db, key)
+    rec = existing.get(key)
+    items.append({
+        "release_key": key,
+        "label": f"Group {group_name} ({gender})",
+        "is_released": bool(rec and rec.is_released),
+        "released_at": (
+            rec.released_at.isoformat() if rec and rec.released_at else None
+        ),
+        "total_candidates": total,
+        "unscored_count": unscored,
+    })
+
+  for key, label in [
+      ("title", "Title Round Results & Scores"),
+      ("coc", "Champion of Champions Results & Scores"),
+  ]:
+    total, unscored = _count_unscored(db, key)
+    rec = existing.get(key)
+    items.append({
+        "release_key": key,
+        "label": label,
+        "is_released": bool(rec and rec.is_released),
+        "released_at": (
+            rec.released_at.isoformat() if rec and rec.released_at else None
+        ),
+        "total_candidates": total,
+        "unscored_count": unscored,
+    })
+
+  return {"releases": items}
+
+
+@app.post(
+    "/admin/releases/{release_key}/release",
+    status_code=200,
+    dependencies=[Depends(verify_admin)],
+)
+def release_bracket(
+    release_key: str,
+    force: bool = Query(default=False),
+    db: Session = Depends(getDB),
+):
+  _, unscored = _count_unscored(db, release_key)
+  if unscored > 0 and not force:
+    raise HTTPException(
+        status_code=400,
+        detail=f"Cannot release: {unscored} candidate(s) still unscored.",
+    )
+
+  now = datetime.now(timezone.utc)
+  rec = (
+      db.query(ResultRelease)
+      .filter(ResultRelease.release_key == release_key)
+      .first()
+  )
+  if rec:
+    rec.is_released = True
+    rec.released_at = now
+  else:
+    db.add(
+        ResultRelease(release_key=release_key, is_released=True, released_at=now)
+    )
+
+  db.commit()
+  return {
+      "release_key": release_key,
+      "is_released": True,
+      "released_at": now.isoformat(),
+  }
+
+
+@app.post(
+    "/admin/releases/{release_key}/unrelease",
+    status_code=200,
+    dependencies=[Depends(verify_admin)],
+)
+def unrelease_bracket(release_key: str, db: Session = Depends(getDB)):
+  _count_unscored(db, release_key)
+
+  rec = (
+      db.query(ResultRelease)
+      .filter(ResultRelease.release_key == release_key)
+      .first()
+  )
+  if rec:
+    rec.is_released = False
+    rec.released_at = None
+  else:
+    db.add(
+        ResultRelease(
+            release_key=release_key, is_released=False, released_at=None
+        )
+    )
+
+  db.commit()
+  return {"release_key": release_key, "is_released": False, "released_at": None}
 
 ValidGroup = Literal["A", "B", "C", "D", "E", "F", "G", "SeniorM"]
 
@@ -282,118 +455,207 @@ def coc_score_submit( payload : ChampionOfChampionScoreInput , db : Session = De
     db.refresh(candidate)
     return candidate
 
-@app.get("/release-group-results" , response_model=PublicResultResponse , status_code=200)
-def get_results ( group_name : Literal["A","B","C","D","E","F","G" , "SeniorM"] , 
-                 gender : Literal["M","F"] , 
-                 db : Session = Depends(getDB)) :
-    
-    gender_full = "Male" if gender.strip() =="M" else "Female"
-    
-    total_count = db.query(Candidates).filter(Candidates.group_name == group_name , Candidates.gender == gender).count()
-    
-    if total_count == 0:
-        raise HTTPException(status_code=404 , detail=f"No Candidates found for group {group_name} , {gender_full}")
-    
-    if not group_name and not gender :
-        raise HTTPException(status_code=400 , detail="Enter a group and gender")
-    
-    is_not_scored = db.query(Candidates).filter(Candidates.group_name == group_name , Candidates.gender == gender , Candidates.actual_score.is_(None)).count()
-    
-    if is_not_scored:
-        return PublicResultResponse(
-            status="Pending",
-            group_name=group_name,
-            gender=gender,
-            unscored_count=is_not_scored,
-            message=(f"{is_not_scored} Candidates are yet to be scored in group {group_name}, {gender_full}"),
-            results = []
-        )
-    
-    results = db.query(Candidates).filter(Candidates.group_name == group_name , Candidates.gender == gender).order_by(Candidates.actual_score.desc() , Candidates.tie_breaker_score.desc() , Candidates.asana_4_score.desc() ).all()
-    
+@app.get(
+    "/release-group-results", response_model=PublicResultResponse, status_code=200
+)
+def get_results(
+    group_name: Literal["A", "B", "C", "D", "E", "F", "G", "SeniorM"],
+    gender: Literal["M", "F"],
+    db: Session = Depends(getDB),
+):
+  gender_full = "Male" if gender.strip() == "M" else "Female"
+
+  total_count = (
+      db.query(Candidates)
+      .filter(Candidates.group_name == group_name, Candidates.gender == gender)
+      .count()
+  )
+  if total_count == 0:
+    raise HTTPException(
+        status_code=404,
+        detail=f"No Candidates found for group {group_name} , {gender_full}",
+    )
+
+  if not is_result_released(db, f"group:{group_name}:{gender}"):
     return PublicResultResponse(
-                status="Released",
-                group_name=group_name,
-                gender=gender,
-                unscored_count=0,
-                message=(f"Results are released for group {group_name}, {gender_full}"),
-                results = results
-            )
-    
-    
-@app.get("/release-title-results"  , response_model=dict , status_code=200)
-def get_title_result ( db : Session= Depends(getDB) ):
-    
-    yog_kumar = db.query(TitleRoundScore).filter(TitleRoundScore.gender == "M" , TitleRoundScore.group_name.in_(["A","B","C"]) , TitleRoundScore.actual_score.isnot(None)).order_by(TitleRoundScore.won_title.desc().nullslast(),TitleRoundScore.actual_score.desc()).first()
-    
-    yog_kumari = db.query(TitleRoundScore).filter(TitleRoundScore.gender == "F" , TitleRoundScore.group_name.in_(["A","B","C"]) , TitleRoundScore.actual_score.isnot(None)).order_by(TitleRoundScore.won_title.desc().nullslast(),TitleRoundScore.actual_score.desc()).first()
-    
-    yog_sundar = db.query(TitleRoundScore).filter(TitleRoundScore.gender == "M" , TitleRoundScore.group_name == "SeniorM" , TitleRoundScore.actual_score.isnot(None)).order_by(TitleRoundScore.won_title.desc().nullslast(),TitleRoundScore.actual_score.desc()).first()
-    
-    yog_sundari = db.query(TitleRoundScore).filter(TitleRoundScore.gender == "F" , TitleRoundScore.group_name.in_(["D","E","F","G"]) , TitleRoundScore.actual_score.isnot(None)).order_by(TitleRoundScore.won_title.desc().nullslast(),TitleRoundScore.actual_score.desc()).first()
-    
-    results = {}
-    
-    if yog_kumar:
-        results["yog_kumar"] = PublicTitleResult(
-                    chest_number = yog_kumar.chest_number,
-                    name = yog_kumar.name,
-                    group_name = yog_kumar.group_name,
-                    gender = yog_kumar.gender,
-                    actual_score = yog_kumar.actual_score,
-                    total_score = yog_kumar.total_score,
-                    title_won = "Yoga Kumar",
-                    institute = yog_kumar.institute
-                )
-    else :
-        results["yog_kumar"] = "Pending"
-        
-    if yog_kumari:
-        results["yog_kumari"] = PublicTitleResult(
-                            chest_number = yog_kumari.chest_number,
-                            name = yog_kumari.name,
-                            group_name = yog_kumari.group_name,
-                            gender = yog_kumari.gender,
-                            actual_score = yog_kumari.actual_score,
-                            total_score = yog_kumari.total_score,
-                            title_won = "Yoga Kumari",
-                            institute = yog_kumari.institute
-                )
-    else :
-        results["yog_kumari"] = "Pending"
-        
-        
-        
-    if yog_sundar:
-        results["yog_sundar"] = PublicTitleResult(
-                            chest_number = yog_sundar.chest_number,
-                            name = yog_sundar.name,
-                            group_name = yog_sundar.group_name,
-                            gender = yog_sundar.gender,
-                            actual_score = yog_sundar.actual_score,
-                            total_score = yog_sundar.total_score,
-                            title_won = "Yoga Sundar",
-                            institute = yog_sundar.institute
-                )
-    else :
-        results["yog_sundar"] = "Pending"
-        
-    
-    if yog_sundari:
-            results["yog_sundari"] = PublicTitleResult(
-                                chest_number = yog_sundari.chest_number,
-                                name = yog_sundari.name,
-                                group_name = yog_sundari.group_name,
-                                gender = yog_sundari.gender,
-                                actual_score = yog_sundari.actual_score,
-                                total_score = yog_sundari.total_score,
-                                title_won = "Yoga Sundari",
-                                institute = yog_sundari.institute
-                    )
-    else :
-        results["yog_sundari"] = "Pending"
-        
-    return results
+        status="Pending",
+        group_name=group_name,
+        gender=gender,
+        unscored_count=0,
+        message=(
+            f"Results for group {group_name}, {gender_full} have not been"
+            " officially released yet."
+        ),
+        results=[],
+    )
+
+  is_not_scored = (
+      db.query(Candidates)
+      .filter(
+          Candidates.group_name == group_name,
+          Candidates.gender == gender,
+          Candidates.actual_score.is_(None),
+      )
+      .count()
+  )
+
+  if is_not_scored:
+    return PublicResultResponse(
+        status="Pending",
+        group_name=group_name,
+        gender=gender,
+        unscored_count=is_not_scored,
+        message=(
+            f"{is_not_scored} Candidates are yet to be scored in group"
+            f" {group_name}, {gender_full}"
+        ),
+        results=[],
+    )
+
+  results = (
+      db.query(Candidates)
+      .filter(Candidates.group_name == group_name, Candidates.gender == gender)
+      .order_by(
+          Candidates.actual_score.desc(),
+          Candidates.tie_breaker_score.desc(),
+          Candidates.asana_4_score.desc(),
+      )
+      .all()
+  )
+
+  return PublicResultResponse(
+      status="Released",
+      group_name=group_name,
+      gender=gender,
+      unscored_count=0,
+      message=f"Results are released for group {group_name}, {gender_full}",
+      results=results,
+  )
+
+
+@app.get("/release-title-results", response_model=dict, status_code=200)
+def get_title_result(db: Session = Depends(getDB)):
+  if not is_result_released(db, "title"):
+    return {
+        "status": "Pending",
+        "yog_kumar": "Pending",
+        "yog_kumari": "Pending",
+        "yog_sundar": "Pending",
+        "yog_sundari": "Pending",
+    }
+
+  yog_kumar = (
+      db.query(TitleRoundScore)
+      .filter(
+          TitleRoundScore.gender == "M",
+          TitleRoundScore.group_name.in_(["A", "B", "C"]),
+          TitleRoundScore.actual_score.isnot(None),
+      )
+      .order_by(
+          TitleRoundScore.won_title.desc().nullslast(),
+          TitleRoundScore.actual_score.desc(),
+      )
+      .first()
+  )
+  yog_kumari = (
+      db.query(TitleRoundScore)
+      .filter(
+          TitleRoundScore.gender == "F",
+          TitleRoundScore.group_name.in_(["A", "B", "C"]),
+          TitleRoundScore.actual_score.isnot(None),
+      )
+      .order_by(
+          TitleRoundScore.won_title.desc().nullslast(),
+          TitleRoundScore.actual_score.desc(),
+      )
+      .first()
+  )
+  yog_sundar = (
+      db.query(TitleRoundScore)
+      .filter(
+          TitleRoundScore.gender == "M",
+          TitleRoundScore.group_name == "SeniorM",
+          TitleRoundScore.actual_score.isnot(None),
+      )
+      .order_by(
+          TitleRoundScore.won_title.desc().nullslast(),
+          TitleRoundScore.actual_score.desc(),
+      )
+      .first()
+  )
+  yog_sundari = (
+      db.query(TitleRoundScore)
+      .filter(
+          TitleRoundScore.gender == "F",
+          TitleRoundScore.group_name.in_(["D", "E", "F", "G"]),
+          TitleRoundScore.actual_score.isnot(None),
+      )
+      .order_by(
+          TitleRoundScore.won_title.desc().nullslast(),
+          TitleRoundScore.actual_score.desc(),
+      )
+      .first()
+  )
+
+  return {
+      "status": "Released",
+      "yog_kumar": (
+          PublicTitleResult(
+              chest_number=yog_kumar.chest_number,
+              name=yog_kumar.name,
+              group_name=yog_kumar.group_name,
+              gender=yog_kumar.gender,
+              actual_score=yog_kumar.actual_score,
+              total_score=yog_kumar.total_score,
+              title_won="Yoga Kumar",
+              institute=yog_kumar.institute,
+          )
+          if yog_kumar
+          else "Pending"
+      ),
+      "yog_kumari": (
+          PublicTitleResult(
+              chest_number=yog_kumari.chest_number,
+              name=yog_kumari.name,
+              group_name=yog_kumari.group_name,
+              gender=yog_kumari.gender,
+              actual_score=yog_kumari.actual_score,
+              total_score=yog_kumari.total_score,
+              title_won="Yoga Kumari",
+              institute=yog_kumari.institute,
+          )
+          if yog_kumari
+          else "Pending"
+      ),
+      "yog_sundar": (
+          PublicTitleResult(
+              chest_number=yog_sundar.chest_number,
+              name=yog_sundar.name,
+              group_name=yog_sundar.group_name,
+              gender=yog_sundar.gender,
+              actual_score=yog_sundar.actual_score,
+              total_score=yog_sundar.total_score,
+              title_won="Yoga Sundar",
+              institute=yog_sundar.institute,
+          )
+          if yog_sundar
+          else "Pending"
+      ),
+      "yog_sundari": (
+          PublicTitleResult(
+              chest_number=yog_sundari.chest_number,
+              name=yog_sundari.name,
+              group_name=yog_sundari.group_name,
+              gender=yog_sundari.gender,
+              actual_score=yog_sundari.actual_score,
+              total_score=yog_sundari.total_score,
+              title_won="Yoga Sundari",
+              institute=yog_sundari.institute,
+          )
+          if yog_sundari
+          else "Pending"
+      ),
+  }
 
 
 @app.post("/admin/seed-title-round-candidates" , status_code=200 , dependencies=[Depends(verify_admin)])
@@ -633,6 +895,12 @@ def get_coc_round_candidates(
   
 @app.get("/release-coc-results", response_model=dict, status_code=200)
 def get_coc_results(db: Session = Depends(getDB)):
+  if not is_result_released(db, "coc"):
+    return {
+        "status": "Pending",
+        "champion_of_champions": "Pending",
+    }
+
   total_contenders = db.query(ChampionOfChampionScores).count()
   unscored_count = (
       db.query(ChampionOfChampionScores)
@@ -642,6 +910,7 @@ def get_coc_results(db: Session = Depends(getDB)):
 
   if total_contenders == 0 or unscored_count > 0:
     return {
+        "status": "Pending",
         "champion_of_champions": "Pending",
         "unscored_count": unscored_count,
     }
@@ -659,6 +928,7 @@ def get_coc_results(db: Session = Depends(getDB)):
   )
 
   return {
+      "status": "Released",
       "champion_of_champions": PublicTitleResult(
           chest_number=winner.chest_number,
           name=winner.name,
@@ -668,7 +938,7 @@ def get_coc_results(db: Session = Depends(getDB)):
           total_score=winner.total_score,
           title_won="Champion of Champions",
           institute=winner.institute,
-      )
+      ),
   }
   
   
@@ -1273,20 +1543,41 @@ def get_live_judge_assignments(db: Session = Depends(getDB)):
   
 @app.get("/title-round/scores", status_code=200)
 def get_public_title_round_scores(db: Session = Depends(getDB)):
-    return (
-        db.query(TitleRoundScore)
-        .order_by(
-            TitleRoundScore.won_title.desc().nullslast(),
-            TitleRoundScore.actual_score.desc().nullslast(),
-            TitleRoundScore.chest_number.asc(),
-        )
-        .all()
-    )
+  if not is_result_released(db, "title"):
+    return {
+        "status": "Pending",
+        "message": "Title Round scores have not been officially released yet.",
+        "scores": [],
+    }
+  rows = (
+      db.query(TitleRoundScore)
+      .order_by(
+          TitleRoundScore.won_title.desc().nullslast(),
+          TitleRoundScore.actual_score.desc().nullslast(),
+          TitleRoundScore.chest_number.asc(),
+      )
+      .all()
+  )
+  return {
+      "status": "Released",
+      "scores": [
+          TitleScoreResponseModel.model_validate(r) for r in rows
+      ],
+  }
 
 
 @app.get("/coc-round/scores", status_code=200)
 def get_public_coc_round_scores(db: Session = Depends(getDB)):
-  return (
+  if not is_result_released(db, "coc"):
+    return {
+        "status": "Pending",
+        "message": (
+            "Champion of Champions scores have not been officially released"
+            " yet."
+        ),
+        "scores": [],
+    }
+  rows = (
       db.query(ChampionOfChampionScores)
       .order_by(
           ChampionOfChampionScores.won_title.desc().nullslast(),
@@ -1295,7 +1586,12 @@ def get_public_coc_round_scores(db: Session = Depends(getDB)):
       )
       .all()
   )
-
+  return {
+      "status": "Released",
+      "scores": [
+          ChampionOfChampionScoreResponseModel.model_validate(r) for r in rows
+      ],
+  }
         
         
     

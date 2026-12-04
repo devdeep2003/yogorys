@@ -1,6 +1,13 @@
-from sqlalchemy import Column , Integer , String , CheckConstraint , Float  , Boolean
+from sqlalchemy import Column , Integer , String , CheckConstraint , Float  , Boolean , DateTime
 from sqlalchemy.dialects.postgresql import JSONB
 from db.database import Base
+
+class ResultRelease(Base):
+  __tablename__ = "result_releases"
+
+  release_key = Column(String, primary_key=True, index=True)
+  is_released = Column(Boolean, nullable=False, default=False)
+  released_at = Column(DateTime(timezone=True), nullable=True)
 
 class Candidates( Base ):
     __tablename__ = "candidates"
