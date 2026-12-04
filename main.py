@@ -1270,6 +1270,31 @@ def get_live_judge_assignments(db: Session = Depends(getDB)):
       "judges": judges,
       "active_by_bracket": active_by_bracket,
   }
+  
+@app.get("/title-round/scores", status_code=200)
+def get_public_title_round_scores(db: Session = Depends(getDB)):
+    return (
+        db.query(TitleRoundScore)
+        .order_by(
+            TitleRoundScore.won_title.desc().nullslast(),
+            TitleRoundScore.actual_score.desc().nullslast(),
+            TitleRoundScore.chest_number.asc(),
+        )
+        .all()
+    )
+
+
+@app.get("/coc-round/scores", status_code=200)
+def get_public_coc_round_scores(db: Session = Depends(getDB)):
+  return (
+      db.query(ChampionOfChampionScores)
+      .order_by(
+          ChampionOfChampionScores.won_title.desc().nullslast(),
+          ChampionOfChampionScores.actual_score.desc().nullslast(),
+          ChampionOfChampionScores.chest_number.asc(),
+      )
+      .all()
+  )
 
         
         
